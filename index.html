@@ -4555,85 +4555,88 @@ async function abrirScanner(inputId, tipo) {
   document.getElementById('scan-detected').classList.remove('show');
   document.getElementById('scan-confirm-btn').style.display = 'none';
   document.getElementById('scan-rescan-btn').style.display = 'none';
-  document.getElementById('scan-hint').textContent = 'Aponte a câmera para o código de barras';
+  document.getElementById('scan-hint').textContent = 'Iniciando câmera...';
   modal.classList.add('open');
+
+  // iOS Safari: tenta getUserMedia direto
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    fecharScanner();
+    _usarFotoFallback(inputId, tipo);
+    return;
+  }
 
   try {
     _scanStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }
+      video: { facingMode: { ideal: 'environment' } }
     });
     const video = document.getElementById('scan-video');
     video.srcObject = _scanStream;
-    await video.play();
+    video.setAttribute('playsinline', true);
+    video.setAttribute('autoplay', true);
+    video.muted = true;
 
-    // Tenta BarcodeDetector nativo primeiro (Android Chrome), senão usa puro JS
-    if ('BarcodeDetector' in window) {
-      try {
-        _scanDetector = new BarcodeDetector({
-          formats: ['code_128','code_39','ean_13','ean_8','qr_code']
-        });
-        _iniciarDeteccaoNativa(video);
-      } catch(e) {
-        _iniciarDeteccaoJS(video);
+    // iOS precisa de .play() explícito
+    try { await video.play(); } catch(e) {}
+
+    document.getElementById('scan-hint').textContent = 'Aponte para o código de barras';
+
+    // Aguarda video ter dimensões
+    let attempts = 0;
+    const waitVideo = setInterval(() => {
+      attempts++;
+      if (video.videoWidth > 0 || attempts > 20) {
+        clearInterval(waitVideo);
+        if ('BarcodeDetector' in window) {
+          try {
+            _scanDetector = new BarcodeDetector({ formats: ['code_128','code_39','ean_13','ean_8','qr_code'] });
+            _iniciarDeteccaoNativa(video);
+          } catch(e) { _iniciarDeteccaoJS(video); }
+        } else {
+          _iniciarDeteccaoJS(video);
+        }
       }
-    } else {
-      // iOS Safari / Firefox / qualquer outro — usa leitor JS puro
-      _iniciarDeteccaoJS(video);
-    }
+    }, 200);
+
   } catch(e) {
     fecharScanner();
-    showToast('Erro ao acessar câmera: ' + e.message, 'error');
+    // Permissão negada ou não disponível — usa fallback de foto
+    _usarFotoFallback(inputId, tipo);
   }
 }
 
-function _iniciarDeteccaoNativa(video) {
-  _scanInterval = setInterval(async () => {
-    if (!video.readyState || video.readyState < 2) return;
-    try {
-      const barcodes = await _scanDetector.detect(video);
-      if (barcodes.length) _onBarcode(barcodes[0].rawValue);
-    } catch(e) {}
-  }, 250);
-}
-
-function _iniciarDeteccaoJS(video) {
-  _scanInterval = setInterval(() => {
-    if (!video.readyState || video.readyState < 2) return;
-    try {
-      const result = BarcodeScanner.decodeFromVideo(video);
-      if (result) _onBarcode(result);
-    } catch(e) {}
-  }, 350);
-}
-
-function _onBarcode(raw) {
-  const val = (_scanTipo === 'cil') ? raw.trim().toUpperCase().slice(-7) : raw.trim().toUpperCase();
-  if (val === _scanLastVal || val.length < 3) return;
-  _scanLastVal = val;
-
-  // Para detecção contínua
-  if (_scanInterval) { clearInterval(_scanInterval); _scanInterval = null; }
-
-  // Flash + som
-  const flash = document.getElementById('scan-flash');
-  flash.classList.add('flash');
-  setTimeout(() => flash.classList.remove('flash'), 200);
-  try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.connect(gain); gain.connect(ctx.destination);
-    osc.frequency.value = 880;
-    gain.gain.setValueAtTime(0.3, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.12);
-    osc.start(); osc.stop(ctx.currentTime + 0.12);
-  } catch(e) {}
-
-  document.getElementById('scan-detected-val').textContent = val;
-  document.getElementById('scan-detected').classList.add('show');
-  document.getElementById('scan-confirm-btn').style.display = 'block';
-  document.getElementById('scan-rescan-btn').style.display = 'block';
-  document.getElementById('scan-hint').textContent = 'Código detectado! Confirme ou continue.';
+function _usarFotoFallback(inputId, tipo) {
+  // Cria input file temporário para captura de foto
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/*';
+  input.capture = 'environment';
+  input.style.display = 'none';
+  document.body.appendChild(input);
+  input.onchange = async () => {
+    const file = input.files[0];
+    if (!file) { document.body.removeChild(input); return; }
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = img.width; canvas.height = img.height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+      URL.revokeObjectURL(url);
+      const result = BarcodeScanner.decodeFromCanvas(canvas);
+      document.body.removeChild(input);
+      if (result) {
+        const val = (tipo === 'cil') ? result.trim().toUpperCase().slice(-7) : result.trim().toUpperCase();
+        const target = document.getElementById(inputId);
+        if (target) { target.value = val; target.dispatchEvent(new Event('input',{bubbles:true})); }
+        showToast('✓ SN preenchido: ' + val, 'success');
+      } else {
+        showToast('Código não detectado. Tente digitar manualmente.', 'error');
+      }
+    };
+    img.src = url;
+  };
+  input.click();
 }
 
 
